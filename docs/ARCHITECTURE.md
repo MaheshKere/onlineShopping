@@ -1,0 +1,241 @@
+# Unit 0.1 · What does an order promise?
+
+**Current** — Product Catalog has an independent Maven build at services/product-service/pom.xml with verified non-web startup and a dedicated PostgreSQL database. The products table exists. No endpoint, event, cache or deployment exists yet. The diagrams describe the target.
+
+**Outcome** — explain who can make each business promise and follow a purchase when a dependency stops responding.
+
+## Business scope
+
+A shopper can discover an item, save it, supply an address, apply an offer, buy it and follow delivery or cancellation and refund. Admins manage products, categories, prices, inventory, discounts, orders and refunds and inspect sales and audit history. Identity and simulated payment providers and delivery and email integrations are external participants. See [full requirements](../MASTER_PROMPT.md) for registration, login, search, filtering, sorting, reviews, history and all other features.
+
+Suppose a customer saw a price of ₹800 yesterday and two customers now want the last unit. A product page can describe the item. It cannot promise the old price, reserve stock or prove payment. If a browser simply called three write APIs in sequence, closing the tab midway could leave a hold or a charge with no visible outcome. The server needs a durable record of the customer's intent and a way to finish or recover it.
+
+## Planned boundaries
+
+A bounded context is the part of the business where a term has one precise meaning. The same SKU (sellable item identifier) links different facts. A catalog price can change tomorrow while a confirmed order must still show what was agreed yesterday.
+
+|Owner|Why it exists and which facts it controls|
+|---|---|
+|Product Catalog|Describe and discover products. Own SKU, descriptions, categories, active price and proposed review data.|
+|Inventory|Promise scarce units. Own stock, holds, deadlines, releases and committed allocations.|
+|Order|Remember purchase intent and coordinate checkout. Own order lines, accepted prices, address snapshot, status, history and workflow progress.|
+|Payment|Track money separately from order status. Own attempts, sandbox provider references, callbacks and refunds.|
+|Cart|Remember editable purchase intent. Own items and quantities, with wishlist provisionally here.|
+|Notification|Deliver email independently. Own message intents, attempts and delivery outcomes.|
+|Shipping|Manage fulfillment. Own shipments, tracking identifiers and delivery status.|
+|Coupon|Control promotion eligibility, discount rules and redemptions.|
+|Identity / Keycloak|Manage registration, login, credentials, identities and roles. Keep address book ownership open pending profile design.|
+|API Gateway|Route public requests and apply entry policies. Own routing configuration and no commerce records.|
+
+Each persistent service controls its own database, credentials and migrations. Local databases may share one PostgreSQL process. Exchange IDs, APIs and events, never JPA entities or database access. Proposed sales reporting uses locally owned projections (readable copies built from events). Each service records its own audit actions. Profile, reporting and review boundaries need review before implementation.
+
+## Target overview
+
+Solid arrows show direct calls or access. Dotted arrows show selected event paths. Kafka transports records. It does not decide order status. Separate service stores are implicit.
+
+```mermaid
+flowchart LR
+    UI[Customer and admin UI] --> G[API Gateway]
+    UI --> K[Keycloak]
+    G --> C[Product Catalog]
+    G --> A[Cart]
+    G --> O[Order]
+    G --> I[Inventory]
+    G --> D[Coupon]
+    G --> S[Shipping]
+    C --> R[(Redis cache)]
+    O --> C
+    O --> D
+    O -.-> B[Kafka]
+    B -.-> I
+    I -.-> B
+    B -.-> P[Payment]
+    P --> M[Sandbox provider]
+    P -.-> B
+    B -.-> O
+    B -.-> S
+    S -.-> B
+    B -.-> N[Notification]
+    N --> E[Email sandbox]
+```
+
+**Synchronous** means the caller waits for a reply. Use it when a screen needs data now or a checkout decision needs a current quote. Parallel reads can reduce waiting but every required dependency can delay checkout. If validation fails, do not silently accept an increased price. A quote version and validity policy are design work.
+
+**Asynchronous** means a later message carries work or an outcome. A Kafka event reports a fact already recorded. A command asks a particular participant to act. The UI can show pending while workers continue. This reduces simultaneous availability requirements but adds delays, duplicate delivery, schema compatibility and diagnosis work.
+
+## Proposed purchase sequence
+
+Illustrative names, no established API contracts. Each arrow through Kafka represents a separate publish and consume. Order coordinates this candidate flow. We will compare choreography before choosing a durable Saga design. A Saga is a series of local business steps with recovery actions.
+
+```mermaid
+sequenceDiagram
+    actor U as Customer
+    participant G as Gateway
+    participant O as Order
+    participant C as Catalog
+    participant D as Coupon
+    participant B as Kafka
+    participant I as Inventory
+    participant P as Payment
+    participant X as Sandbox
+    participant S as Shipping
+    participant N as Notification
+    U->>G: Submit purchase intent
+    G->>O: Authenticated checkout
+    O->>C: Validate SKU and price
+    C-->>O: Current quote
+    opt Coupon supplied
+        O->>D: Validate offer
+        D-->>O: Eligibility and discount
+    end
+    alt Quote unacceptable
+        O-->>G: Request correction or acceptance
+        G-->>U: Show revised terms
+    else Terms accepted
+        O->>O: Record PENDING order and event
+        O-->>G: Order ID and status
+        G-->>U: Pending
+        O-->>B: OrderCreated
+        B-->>I: Request reservation from order details
+        alt Out of stock
+            I-->>B: InventoryReservationFailed
+            B-->>O: Reject without charging
+        else Reserved
+            I-->>B: InventoryReserved
+            B-->>O: Hold recorded
+            O-->>B: Initiate payment
+            B-->>P: Start attempt
+            P->>X: Process sandbox payment
+            alt Confirmed success with valid hold
+                X-->>P: Paid
+                P-->>B: PaymentCompleted
+                B-->>O: Record success and confirm
+                O-->>B: OrderConfirmed
+                B-->>I: Finalize allocation
+                B-->>S: Start fulfillment
+                S-->>B: ShipmentCreated
+                B-->>N: Send tracking email
+            else Definitive decline
+                X-->>P: Declined
+                P-->>B: PaymentFailed
+                B-->>O: Begin cancellation
+                O-->>B: Release reservation
+                B-->>I: Release hold
+                I-->>B: InventoryReleased
+                B-->>O: Finish cancellation
+            else Response missing
+                P->>P: Record unknown outcome for reconciliation
+            end
+        end
+        U->>G: Check status
+        G->>O: Read customer order
+        O-->>G: Latest recorded state
+        G-->>U: Show progress
+    end
+```
+
+The diagram assumes the hold remains valid on the success path. Expiry during payment, late success, refund recovery, coupon consumption and cancellation races need explicit transition rules before release. Independent consumers may finish in different orders.
+
+## Engineering constraints
+
+- Correctness takes priority for price validation, BigDecimal totals, stock, charge, refund and cancellation decisions. Stock must never go negative. One purchase intent creates at most one order. Repeated API calls, provider callbacks, Kafka events and recovery actions must not repeat business effects. This property is called idempotency.
+- A transaction in one database cannot reverse a provider charge. Across reservation, payment and confirmation, each participant commits locally. Other services may temporarily show an older state. Plan durable workflow progress, reliable publication, reconciliation and visible pending status. A timeout is an unknown outcome.
+- Redis is a candidate for repeated catalog reads, temporary cart acceleration and rate limits after measurement. Stale search results may be acceptable within an agreed window. Cached stock or price cannot authorize checkout.
+- Plan bounded waits, isolated resource pools and circuit breakers for slow dependencies, with limited retries only when safe. Protect customer data with authenticated identity, resource ownership and role checks at services. Trace requests and events with correlation IDs and monitor queue age, pending orders, latency, errors and saturation.
+- Scale read replicas of the application independently behind a load balancer. More instances consume more database connections. Partition event work where ordering permits. A single contested SKU still needs authoritative coordination. Establish latency, availability, recovery and throughput targets from measurements and business needs. No targets or capacity are verified yet.
+
+## Two simulated situations
+
+|Symptom and impact|Investigation|Mitigation and prevention|
+|---|---|---|
+|Old listing price surprises buyers|Compare quote versions, invalidation logs and mismatch counts to identify stale cache vs recent edit.|Refresh listing and ask for acceptance. Enforce server validation and monitor cache age.|
+|Tracking email missing after dispatch|Trace shipment ID through publish and delivery logs. Check lag, provider errors and oldest pending message.|Expose tracking in order history. Recover delivery independently and alert on backlog. Preserve the paid order.|
+
+## Discussion and evidence
+
+A [senior Java candidate report from EXL, May 2026](https://www.jointaro.com/interviews/companies/exl/experiences/senior-java-backend-engineer-noida-uttar-pradesh-may-1-2026-no-offer-neutral-bda63a8a/) describes project failure analysis, Kafka flow and architecture follow-ups. This is anecdotal. The five assessment problems are original practice scenarios, not attributed to an employer.
+
+For an independent walkthrough, pick any arrow and name the owner, what evidence it has and what remains uncertain. There is no live request or debugger breakpoint yet.
+
+## Catalog startup
+
+Unit 1.2 keeps the entry point in com.shopsphere.product alongside package-info.java. That file documents ownership. The application class sets the default component scan boundary.
+
+```mermaid
+flowchart LR
+    A[Boot JAR launcher] --> B[ProductServiceApplication.main]
+    B --> C[SpringApplication.run]
+    C --> D[Load environment]
+    D --> E[Refresh application context]
+    E --> F[Run startup callbacks and return]
+    D -->|Missing required file| G[Fail startup]
+```
+
+@SpringBootApplication combines Boot configuration, component scanning and conditional auto-configuration. During refresh Spring registers bean definitions and creates eager singletons. The core starter keeps the process lightweight until HTTP is needed. A deployment expecting a continuously running server would restart this process repeatedly.
+
+In IntelliJ use JDK 21 and break at main on the main thread. Step into SpringApplication.run(String... args) and inspect the environment and context at refreshContext. Step over refresh and inspect context.isActive(). The smoke test uses the real main method and checks one Catalog configuration bean. Running the JAR separately also checks the Maven plugin packaged the launcher and dependencies.
+
+To reproduce the startup failure, append --spring.config.location=file:./missing-catalog-unit12.properties to the README launch command. A required file is absent, so configuration loading fails before refresh and the process exits 1. Check the configured path and deployment mount before restarting. Remove the test argument to recover. Keep required configuration mandatory.
+
+## Unit 1.3 · Catalog database
+
+A separate local instance costs more memory than a shared cluster but isolates Catalog credentials, data and lifecycle. Podman limits it to one CPU and 384 MiB. The default profile excludes JDBC auto-configuration so the bootstrap test works offline. The postgres profile enables HikariCP with zero minimum idle connections and four maximum per JVM. Four is a local budget. Ten instances could use forty connections.
+
+```mermaid
+sequenceDiagram
+    participant T as CatalogDatabaseTests
+    participant J as JdbcTemplate
+    participant H as HikariCP
+    participant P as PostgreSQL catalog
+    T->>J: queryForMap
+    J->>H: Borrow connection
+    H->>P: Authenticate catalog_app on new connection
+    J->>P: SELECT database, role and privileges
+    P-->>J: One row
+    J->>H: Return connection
+    J-->>T: Verify identity and restrictions
+```
+
+In IntelliJ break at CatalogDatabaseTests.connectsAsRestrictedCatalogRole and DataSourceUtils.doGetConnection on the test thread. Inspect identity after stepping over the query. The single read uses auto-commit with no explicit Spring transaction. Closing the logical connection returns it to the pool. Pool acquisition waits up to three seconds. A pool timeout can indicate busy borrowers even with a healthy server. Check active and waiting counts before increasing the limit. An authentication error instead calls for checking the role and local credential. A Started log alone cannot establish access.
+
+## Unit 1.4 · Versioned product schema
+
+Manual SQL can leave one environment missing a column. The versioned file db/migration/V1__create_products.sql travels with the service. The local verification process receives two credentials. A deployment can isolate migration credentials in a separate job.
+
+```mermaid
+flowchart LR
+    A[postgres and migrate profiles] --> B[Flyway validates history]
+    B --> C[Apply pending migrations as catalog_migrator]
+    C --> D[Record version and checksum]
+    D --> E[JdbcTemplate tests as catalog_app]
+```
+
+Keep applied V1 unchanged. On checksum failure compare the deployed migration with source control, restore the original file and add a new version for intended changes. Validation checks recorded migrations and cannot detect every manual schema edit.
+
+One case-sensitive SKU identifies a listing. Identity IDs may have gaps after rollback. Numeric with a range and round check rejects fractional cents before storage. The initial two-decimal policy excludes higher precision currencies. Currency checks format only. The application has SELECT, INSERT and UPDATE. Inventory owns quantity.
+
+In IntelliJ inspect ProductMigrationTests.schemaIsCurrentAndRestricted after context startup. Check flyway.info().pending() and the JDBC role. Each write test runs in a separate transaction rolled back after the test. The migration commits independently.
+
+## Unit 1.5 · Mapping the V1 table
+
+Product uses field access because @Id is on a field. Hibernate uses the protected constructor when loading rows. The public constructor checks new listings and normalizes prices without rounding. Database constraints still matter for writes outside Java. Currency validation checks format only. PostgreSQL numeric can return varying scales, so compare monetary values numerically.
+
+```mermaid
+sequenceDiagram
+    participant T as ProductMappingTests
+    participant H as Hibernate
+    participant P as PostgreSQL
+    T->>H: persist in test transaction
+    H->>P: INSERT products
+    P-->>H: generated id
+    T->>H: flush then clear
+    T->>H: find by id
+    H->>P: SELECT products by id
+    P-->>H: row
+    H-->>T: different instance
+    T->>H: test framework rolls back
+```
+
+In IntelliJ break before persist and after clear. Watch product.getId() and em.contains(product). IDENTITY matches V1 but requires an insert to obtain the key, limiting insert batching. Flush synchronizes SQL without committing. Clear detaches objects so the first-level cache cannot satisfy find. The test verifies a reload within the same transaction, not visibility to another transaction.
+
+Run migrations before dev startup. On schema validation failure check the active database and Flyway history before correcting migrations. Hibernate validation catches mapping mismatches such as missing columns but does not cover all CHECK constraints. Open Session in View is disabled.
