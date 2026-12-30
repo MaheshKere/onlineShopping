@@ -1,6 +1,6 @@
 # Unit 0.1 · What does an order promise?
 
-**Current** — Product Catalog has an independent Maven build at services/product-service/pom.xml with verified non-web startup and a dedicated PostgreSQL database. The products table exists. No endpoint, event, cache or deployment exists yet. The diagrams describe the target.
+**Current** — Product Catalog has an independent Maven build at services/product-service/pom.xml with verified non-web startup and a dedicated PostgreSQL database. The products table exists. Local product creation is available. No event, cache or deployment exists yet. The diagrams describe the target.
 
 **Outcome** — explain who can make each business promise and follow a purchase when a dependency stops responding.
 
@@ -239,3 +239,95 @@ sequenceDiagram
 In IntelliJ break before persist and after clear. Watch product.getId() and em.contains(product). IDENTITY matches V1 but requires an insert to obtain the key, limiting insert batching. Flush synchronizes SQL without committing. Clear detaches objects so the first-level cache cannot satisfy find. The test verifies a reload within the same transaction, not visibility to another transaction.
 
 Run migrations before dev startup. On schema validation failure check the active database and Flyway history before correcting migrations. Hibernate validation catches mapping mismatches such as missing columns but does not cover all CHECK constraints. Open Session in View is disabled.
+
+## Unit 1.6 · ProductRepository
+
+A listing needs a stable generated ID and a lookup by its case-sensitive business key. Extending Repository with selected signatures avoids exposing delete and unrestricted findAll. JpaRepository would offer more built-in methods but would include operations beyond this contract. The database unique constraint arbitrates duplicate SKUs even if two callers both see an empty lookup.
+
+```mermaid
+flowchart TD
+    A[Spring Data proxy] --> B[SimpleJpaRepository.save]
+    B --> C{Product ID null?}
+    C -->|Yes| D[EntityManager.persist]
+    C -->|No| E[EntityManager.merge]
+    A --> F[Derived findBySku query]
+```
+
+In IntelliJ break at SimpleJpaRepository.save and inspect entityInformation.isNew(entity) in each test. Product has no version field or custom newness strategy. A new product needs an INSERT to receive its identity. For a detached product merge copies state into a managed instance. The original stays detached. An unchanged merge need not issue an UPDATE. The surrounding test transaction keeps the returned instance managed until clear or transaction end.
+
+For SQL output set $env:SPRING_JPA_SHOW_SQL='true' in a temporary PowerShell session and run the README verification script. Expect a deliberate SQLSTATE 23505 in the duplicate test. Spring translates it to DataIntegrityViolationException. Other integrity failures share this exception, so inspect the constraint before attributing a failure to an existing SKU. Roll back the failed transaction before further work.
+
+## Unit 1.7 · Dev creation endpoint
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant F as CatalogWriteFilter
+    participant W as ProductController
+    participant S as ProductService proxy
+    participant P as PostgreSQL
+    C->>F: POST /api/products
+    F->>W: Authorized JSON via DispatcherServlet
+    W->>S: create(validated Product)
+    S->>P: Begin transaction and insert via repository
+    P-->>S: Generated id
+    S->>P: Commit
+    S-->>W: Saved product
+    W-->>C: 201 and Location
+```
+
+Break in doFilterInternal, ProductController.create and ProductService.create on the Tomcat worker thread. Inspect sku and generated id without inspecting credentials. The service transaction ends before MVC serializes the response. PostgreSQL resolves racing inserts. A duplicate rolls back and returns 409 only for SQLSTATE 23505 and products_sku_key. A lost response after commit can lead to 409 on retry. SKU uniqueness alone cannot identify a retry.
+
+The shared local bearer token provides no user identity or role separation. Keep HTTP on loopback. The local cap of 16 workers can still queue on four database connections. A test transaction surrounds MockMvc calls, so those tests verify rollback-safe behavior rather than externally visible commits.
+
+## Unit 1.8 · Request validation
+
+```mermaid
+flowchart LR
+    F[CatalogWriteFilter] -->|Valid bearer| J[Jackson reads JSON]
+    F -->|Missing or wrong| U[401]
+    J -->|Malformed| B[400]
+    J --> V[Validate CreateProduct]
+    V -->|Invalid fields| B
+    V -->|Valid| C[Controller and transactional service]
+```
+
+In IntelliJ break at chain.doFilter, RequestResponseBodyMethodProcessor.resolveArgument and ProductController.create. On the request thread inspect the binding result for a negative price. Spring MVC raises MethodArgumentNotValidException before invoking the controller. Malformed JSON fails earlier with HttpMessageNotReadableException. Neither path invokes the product write transaction.
+
+The record removes insignificant decimal zeros before @Digits. CodePointLength is Hibernate Validator specific and counts supplementary characters consistently with the entity. Keeping entity and SQL checks protects non-HTTP paths but requires keeping boundaries aligned. Duplicate SKUs remain a database decision.
+
+## Unit 1.9 · Problem details
+
+```mermaid
+flowchart LR
+    F[CatalogWriteFilter] -->|Unauthorized| P[CatalogProblems]
+    F -->|Authorized| D[DispatcherServlet]
+    D -->|Known failures| A[CatalogExceptionHandler]
+    A --> P
+    D -->|Other MVC failures| B[Boot problem advice]
+```
+
+Break in CatalogWriteFilter before mapper.writeValue for missing credentials. The request never enters MVC. For invalid fields break in CatalogExceptionHandler.validation and inspect the binding result. Both paths use the same ProblemDetail builder. The servlet thread writes a 401 with a Bearer challenge directly. MVC serializes handler results through its message converters.
+
+The initial validation test received about:blank because Boot advice handled the exception first. Order -1 gives Catalog handlers priority while preserving Boot defaults for other MVC exceptions. Duplicate detection requires SQLSTATE 23505 and products_sku_key. Changing that constraint name requires updating the handler. An unexpected integrity failure gets a generic response and a server-side log.
+
+## Unit 1.10 · Retrieve a listing
+
+```mermaid
+sequenceDiagram
+    participant C as ProductController
+    participant S as ProductService proxy
+    participant R as ProductRepository
+    participant H as CatalogExceptionHandler
+    C->>S: getById after positive long validation
+    S->>R: findById in read-only transaction
+    alt Listing exists
+        R-->>S: Optional with Product
+        S-->>C: Transaction ends before DTO mapping
+    else No row
+        R-->>S: Empty Optional
+        S-->>H: MVC resolves ProductNotFoundException
+    end
+```
+
+The dev filter checks POST only. A loopback GET uses the Tomcat request thread. Break in ProductService.getById and SimpleJpaRepository.findById. Inspect the Optional and step into productNotFound for an absent ID. A cold primary key lookup uses a SELECT through Hibernate and HikariCP. The read-only hint allows optimizations and does not replace database permissions. Database failures propagate separately. With open-in-view disabled the shared response reads only loaded scalar fields. No Inventory lookup or stock guarantee.

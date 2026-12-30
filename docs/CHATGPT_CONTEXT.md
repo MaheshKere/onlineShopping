@@ -1,4 +1,4 @@
-# ShopSphere · handoff after Phase 1, Unit 1.5
+# ShopSphere · handoff after Phase 1, Unit 1.10
 
 Mahesh has 12 years of Java experience including telecom microservices. Goal is senior, lead and solution architect reasoning through a practical shopping system. Codex implements one unit per explicit NEXT. Do not infer professional incidents or mastery.
 
@@ -14,8 +14,18 @@ Target independent Spring Boot services from day one. Product Catalog owns curre
 4. A provider reports a successful charge after the reservation expired and Order restarted. What evidence would you inspect and how would you decide the final outcome?
 5. Scaling from 5 to 50 pods doubles p99 latency while CPU stays at 20%. What would you measure first and how would you test your hypothesis?
 
-No answers assessed or gaps inferred. Next only on NEXT — 1.6, Spring Data repository and persistence test.
+No answers assessed or gaps inferred. Next only on NEXT — 1.11, entity lifecycle, dirty checking and flush versus commit.
  
 Unit 1.4 follow-up. Run-CatalogDev.ps1 verified dev plus postgres startup with SELECT 1 and no migration role. CatalogDatabaseTests now uses dev. All six tests passed. Default remains database independent.
 
-Unit 1.5 verified Product field mapping, Long IDENTITY and BigDecimal via EntityManager. All 12 tests passed with Verify-CatalogDatabase.ps1, zero product rows after rollback. Dev launcher verified with CATALOG_DB_PASSWORD. Hibernate validates Flyway V1. Standalone connectivity test bypasses schema validation for first setup. Review flush versus commit and why clear precedes find. No repository yet.
+Unit 1.5 verified Product field mapping, Long IDENTITY and BigDecimal via EntityManager. All 12 tests passed with Verify-CatalogDatabase.ps1, zero product rows after rollback. Dev launcher verified with CATALOG_DB_PASSWORD. Hibernate validates Flyway V1. Standalone connectivity test bypasses schema validation for first setup. Review flush versus commit and why clear precedes find.
+
+Unit 1.6 completed. ProductRepository exposes save, findById and exact findBySku via Spring Data Repository. Verify-CatalogDatabase.ps1 passed 15 tests including three repository tests on PostgreSQL. Observed INSERT, SELECT by ID and SKU, missing case variant, managed merge copy and duplicate SKU SQLSTATE 23505. No matching test rows after rollback. Cross-transaction visibility and concurrent writes untested. Review why save returns an entity. HTTP added in 1.7.
+
+Unit 1.7 verified 19 tests. Dev serves POST /api/products via loopback Tomcat with a separate CATALOG_WRITE_TOKEN in ignored .env. Default stays offline. Fixed default startup failure by scoping ProductService to postgres. Real HTTP verified 401 and authenticated 400. MockMvc plus PostgreSQL verified 201, Location and 409 under test rollback. A committed live POST was not attempted. Server stopped. Revisit transaction boundaries and duplicate races. GET pending.
+
+Unit 1.8 verified Jakarta validation on CreateProduct before controller execution. Verify-CatalogDatabase.ps1 passed 30 tests including 15 HTTP checks. Authenticated invalid fields and malformed JSON produce 400. Missing authentication produces 401 first. MockMvc covers Unicode boundaries and exact monetary values. No matching test rows remained. Field errors are internal until Unit 1.9. Review filter versus MVC argument resolution.
+
+Unit 1.9 completed. Verify-CatalogDatabase.ps1 passed 32 tests including 17 HTTP checks after fixing handler priority. Live HTTP checked 401 and validated 400. MockMvc covered 409, malformed JSON and default 415. Other integrity failures map to a generic 500, not exercised. Review the filter versus MVC boundary and advice order.
+
+Unit 1.10 verified GET /api/products/{id} without the local write token. Shared ProductResponse, read-only service and ProductNotFoundException advice. All 38 tests passed including 23 HTTP tests. Live JAR checked 200 for ID 67, 400 for zero and 404 for a missing positive ID. One existing row preserved. Verification server stopped. Review why missing rows and database failures differ.
