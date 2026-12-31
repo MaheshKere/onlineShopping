@@ -1,6 +1,6 @@
 # Unit 0.1 · What does an order promise?
 
-**Current** — Product Catalog has an independent Maven build at services/product-service/pom.xml with verified non-web startup and a dedicated PostgreSQL database. The products table exists. Local product creation is available. No event, cache or deployment exists yet. The diagrams describe the target.
+**Current** — Product Catalog has an independent Maven build at services/product-service/pom.xml with verified non-web startup and a dedicated PostgreSQL database. The products table exists. Local product creation is available. Inventory has a separate executable bootstrap. No event, cache or deployment exists yet. The diagrams describe the target.
 
 **Outcome** — explain who can make each business promise and follow a purchase when a dependency stops responding.
 
@@ -401,3 +401,74 @@ Catalog owns both tables. Product holds the nullable foreign key. Categories can
 In CategoryFetchTests break at lazy.stream and service.list. Inspect Hibernate.isInitialized before touching category names. Expanding a proxy in the debugger can itself trigger SQL. A cold context with three distinct category IDs issued one product query then three category queries. Repeated IDs can reuse managed categories. Access after detachment without initialization can fail when open-in-view is disabled.
 
 A query-specific entity graph requests category data for listing and detail. Hibernate emitted LEFT JOIN and retained uncategorized products. This to-one join preserves row counts. A collection fetch join can multiply rows and compromise pagination. EAGER specifies availability but does not guarantee a single query. A DTO projection could reduce selected columns, while batch fetching reduces round trips when access is conditional. Full pages can still need a count. SQL statement counts are measured, latency gains are untested.
+
+## Catalog plan comparison
+
+Unit 1.15 on 2026-12-31 used scripts/Compare-CatalogPlans.ps1 and scripts/catalog-plans.sql. PostgreSQL 17.11, 1 CPU, 512 MiB, tmpfs, parallel query disabled. V1 and V2 ran directly. Generated 100,000 listings with 10,000 distinct prices, ten products per price, 100 categories and 10% uncategorized. VACUUM ANALYZE preceded measurement. Each case had one warmup and five EXPLAIN (ANALYZE, BUFFERS, TIMING OFF) runs per phase. Ordered results matched.
+
+|Query|Baseline median ms|Indexed median ms|Shared buffer hits before / after|
+|---|---:|---:|---:|
+|Price DESC, ID DESC, first 10|47.296|0.072|1012 / 15|
+|Same, offset 90000|132.473|65.815|1012 / 90903|
+|Count all IDs|4.217|6.278|1011 / 1011|
+|Count price 9000 through 9099|6.783|0.147|1011 / 8|
+
+All median shared reads were zero. Hits can revisit the same block. These are local execution times excluding planning, client transfer, JVM work and concurrent traffic. A single before/after run cannot establish a regression for the unchanged count plan.
+
+```mermaid
+flowchart LR
+    A[Scan 100000 products] --> B[Hash left join] --> C[Top N sort] --> D[Limit 10]
+    E[Backward price and ID index scan] --> F[Nested loop with cached category lookups] --> G[Limit 10]
+```
+
+A B-tree descends through ordered separator keys to leaf entries. Reversing traversal of (price,id) supplies both descending sort keys. ID first would primarily order by ID. The limit stopped the indexed first page at ten rows. The deep baseline used external merge sorting. The indexed deep page still skipped 90,000 entries. An ordered cursor can avoid this offset for sequential navigation.
+
+For the selective count, 1,135 estimated versus 1,000 actual rows correspond to roughly 1% of the table. Both price and id are available in the index, allowing an index-only plan with visibility checks. Counting every row retained the sequential scan. The index occupied 3104 kB and adds write maintenance for inserts and price changes. Keep it experimental until representative workload, write costs and deployment locking are assessed. No index migration was applied.
+
+## Unit 2.1 · Catalog connection baseline
+
+```mermaid
+sequenceDiagram
+    participant W as Writer
+    participant H as HikariCP
+    participant R as Independent reader
+    W->>H: Borrow A and flush price 10
+    R->>H: Borrow B while A is retained
+    H-->>R: Read committed price 1
+    R->>H: Release B
+    W->>H: Commit and release A
+    R->>H: New transaction reads 10
+```
+
+ProductCommitIT observes the application pool directly. In the separate saturation test four logical handles were held without running expensive SQL. A single executor thread called getConnection and received SQLTransientConnectionException after 3020 ms. Closing the handles restored capacity. SELECT 1 succeeded and four connections were idle. No HTTP load, slow SQL or production sizing was simulated.
+
+Debugger locations are observe and the reader callback. Compare writerPid with the inner pg_backend_pid(). Pausing all threads distorts timeout measurements. In an incident compare pending borrowers and acquisition latency with connection usage duration, PostgreSQL lock waits and traces of work inside transactions. Shorten transaction scope before considering more capacity. Recheck the combined budget across instances. Avoid holding every slot across nested independent transactions.
+
+Practice scenarios generated for this project, with no company attribution. Explain low database CPU during checkout timeouts. Diagnose four outer transactions simultaneously requesting independent connections. Explain how to distinguish an idle pooled session from a leak. See [Spring transaction propagation](https://docs.spring.io/spring-framework/reference/data-access/transaction/declarative/tx-propagation.html) and [HikariCP monitoring](https://github.com/brettwooldridge/HikariCP/wiki/MBean-%28JMX%29-Monitoring-and-Management).
+
+## Unit 2.2 · Independent Inventory build
+
+```mermaid
+flowchart LR
+    C[Catalog POM] --> A[product-service JAR]
+    A --> P[(Catalog DB)]
+    I[Inventory POM] --> B[inventory-service JAR]
+```
+
+Each service resolves its own parent and dependencies. No reactor build, shared entity or cross-service database access is needed. Both use the same Boot version today. Upgrades and releases can diverge, so compatibility checks will matter when a contract exists.
+
+Catalog describes listings and prices. The proposed Inventory boundary owns availability and reservations keyed by SKU. A displayed quantity may be stale. A future reservation must decide availability at write time. On an Inventory outage, browsing can show availability unknown while checkout avoids promising stock. These are design goals. No network call exists today.
+
+Debug InventoryServiceApplication.main on the main thread and inspect the context in InventoryServiceApplicationTests. Verify the application name and absence of a DataSource. Startup and normal JVM exit only establish bootstrap correctness.
+
+Reading: [Microsoft Azure Architecture Center on microservice data ownership](https://learn.microsoft.com/en-us/azure/architecture/microservices/design/data-considerations). [Candidate-reported SDE2 inventory design discussion](https://leetcode.com/discuss/post/8512004/amazon-sde2-interview-experience-oa-phon-jhvj/) is anecdotal and does not establish senior interview frequency. ShopSphere practice prompts concern the final unit of stock and unavailable Inventory.
+
+## Unit 2.3 completed 2026-12-31
+
+Inventory owns stock by case-sensitive SKU without a Catalog foreign key. The postgres profile runs Flyway V1 as inventory_migrator. The inventory_app role has SELECT on stock. StockRepository.findAvailable uses JdbcTemplate and a bound primary-key lookup. Empty means unknown, zero means sold out, database errors propagate. A single statement reads a snapshot without reserving units. No HTTP or write path yet.
+
+Inventory Maven verify passed the default offline bootstrap test. scripts/Verify-InventoryStock.ps1 passed StockRepositoryIT on disposable Podman PostgreSQL 17 including constraints and UPDATE privilege denial. No persistent database provisioned. Understanding unassessed. Historical checkpoint before the Phase 2 batch.
+
+## Phase 2 through 2.22 · 2026-12-31
+
+Completed 2.4–2.22 together by explicit request. [Phase 2 guide](PHASE2.md) records design, commands, test boundaries and open questions. Java 21, separate Maven services and disposable PostgreSQL 17 databases. Verify-InventoryStock.ps1 passed five tests including stale writes, monitor comparison, version checks, deadlock, conditional reservation and expiry. V2 grants column updates and holds access. Verify-Order.ps1 passed three tests including cold JVM replay, Catalog HTTP fixture and transition guards. Verify-Payment.ps1 passed three sandbox tests including lost response and duplicate callbacks. No persistent databases or live checkout deployment. Local buyer identity is simulated. Understanding unassessed. Stop before Phase 3. Next only on NEXT is 3.1, local KRaft profile.

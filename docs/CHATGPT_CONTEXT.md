@@ -1,4 +1,4 @@
-# ShopSphere · handoff after Phase 1, Unit 1.14
+# ShopSphere · handoff after Phase 2, Unit 2.22
 
 Mahesh has 12 years of Java experience including telecom microservices. Goal is senior, lead and solution architect reasoning through a practical shopping system. Codex implements one unit per explicit NEXT. Do not infer professional incidents or mastery.
 
@@ -14,7 +14,7 @@ Target independent Spring Boot services from day one. Product Catalog owns curre
 4. A provider reports a successful charge after the reservation expired and Order restarted. What evidence would you inspect and how would you decide the final outcome?
 5. Scaling from 5 to 50 pods doubles p99 latency while CPU stays at 20%. What would you measure first and how would you test your hypothesis?
 
-No answers assessed or gaps inferred. Next only on NEXT — 1.15, query plans and index comparison.
+No answers assessed or gaps inferred. Next only on NEXT — Phase 3 Unit 3.1, local KRaft profile.
  
 Unit 1.4 follow-up. Run-CatalogDev.ps1 verified dev plus postgres startup with SELECT 1 and no migration role. CatalogDatabaseTests now uses dev. All six tests passed. Default remains database independent.
 
@@ -37,3 +37,19 @@ Unit 1.12 completed. GET /api/products uses a bounded zero-based PageRequest wit
 Unit 1.13 completed. ProductFilter builds a JPA Specification for name and inclusive minPrice/maxPrice. Tests passed for 61 regular cases and separate ProductCommitIT. PostgreSQL SQL traces confirmed matching predicates for content and count. No query plan benchmark. Review wildcard escaping and filtering before pagination. Understanding unassessed.
 
 Unit 1.14 complete. Flyway V2 added optional Catalog categories. Product.category is lazy. EntityGraph on findAll and findById produced LEFT JOIN. Three products with distinct categories required four SELECTs with lazy access versus one joined short page, two statements for a full page including count. Verified 64 regular tests and isolated ProductCommitIT. Two original products remain uncategorized and zero categories remain after rollback. Optional categoryId on POST. No performance benchmark. Understanding unassessed.
+
+Unit 1.15 completed 2026-12-31. Compare-CatalogPlans.ps1 verified equal results on 100k synthetic rows with and without a (price,id) B-tree. Five warm runs per case. First-page median 47.296 to 0.072 ms. Unfiltered count kept a sequential scan. Deep offset still traversed 90,010 entries. Test container removed. No V3 or live index. Regular suite passed 64 tests. Review selectivity, LIMIT and why total latency needs separate measurement. Understanding unassessed.
+
+2026-12-31 Unit 2.1 verified. Regular Maven suite 64 passed. Two ProductCommitIT tests passed in temporary PostgreSQL. ProductService create and read confirmed persisted SKU. Active 0/1/2/1/0 across service completion, writer, REQUIRES_NEW reader with distinct backend PID, resumed writer and final read. Four occupied slots plus one waiting borrower, timeout after 3020 ms, then SELECT 1 and zero active. Temporary database removed. No pool tuning or Inventory code. Review transaction ownership and pool waits. No assessment rating inferred.
+
+Unit 2.2 completed 2026-12-31. Inventory is a standalone Spring Boot 3.5.16 Java 21 Maven application under services/inventory-service. Offline verify passed one smoke test, JAR launched and exited 0. No Catalog dependency, web listener, storage or deployment. Inventory will own stock and reservations by SKU. Assessment declined, no gaps inferred. Next only on NEXT.
+
+## Unit 2.3 completed 2026-12-31
+
+Inventory owns stock by case-sensitive SKU without a Catalog foreign key. The postgres profile runs Flyway V1 as inventory_migrator. The inventory_app role has SELECT on stock. StockRepository.findAvailable uses JdbcTemplate and a bound primary-key lookup. Empty means unknown, zero means sold out, database errors propagate. A single statement reads a snapshot without reserving units. No HTTP or write path yet.
+
+Inventory Maven verify passed the default offline bootstrap test. scripts/Verify-InventoryStock.ps1 passed StockRepositoryIT on disposable Podman PostgreSQL 17 including constraints and UPDATE privilege denial. No persistent database provisioned. Understanding unassessed. Historical checkpoint before the Phase 2 batch.
+
+## Phase 2 through 2.22 · 2026-12-31
+
+Completed 2.4–2.22 together by explicit request. [Phase 2 guide](PHASE2.md) records design, commands, test boundaries and open questions. Java 21, separate Maven services and disposable PostgreSQL 17 databases. Verify-InventoryStock.ps1 passed five tests including stale writes, monitor comparison, version checks, deadlock, conditional reservation and expiry. V2 grants column updates and holds access. Verify-Order.ps1 passed three tests including cold JVM replay, Catalog HTTP fixture and transition guards. Verify-Payment.ps1 passed three sandbox tests including lost response and duplicate callbacks. No persistent databases or live checkout deployment. Local buyer identity is simulated. Understanding unassessed. Stop before Phase 3. Next only on NEXT is 3.1, local KRaft profile.
