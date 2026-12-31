@@ -18,6 +18,7 @@ import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilde
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.MethodArgumentNotValidException;
 
+import java.math.BigDecimal;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -32,6 +33,155 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 @EnabledIfEnvironmentVariable(named = "CATALOG_MIGRATION_PASSWORD", matches = ".+")
 class ProductHttpTests {
     private static final String AUTH = "Bearer local-test-token-for-http-tests-only";
+
+    @Test
+    @Transactional
+    void createsAndListsCategorizedProduct(@Autowired MockMvc mvc, @Autowired jakarta.persistence.EntityManager em)
+            throws Exception {
+        String marker = UUID.randomUUID().toString();
+        Category category = new Category(marker);
+        em.persist(category);
+        em.clear();
+        var response = mvc.perform(post("/api/products").header("Authorization", AUTH)
+                        .contentType(MediaType.APPLICATION_JSON).content("""
+                                {"sku":"%s","name":"%s","price":1,"currency":"INR","categoryId":%d}
+                                """.formatted(marker, marker, category.getId())))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.category.name").value(marker))
+                .andReturn().getResponse();
+        em.clear();
+        mvc.perform(get(response.getHeader("Location")))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.category.id").value(category.getId()));
+        em.clear();
+        mvc.perform(get("/api/products").param("name", marker))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.items[0].category.name").value(marker));
+    }
+
+    @Test
+    @Transactional
+    void rejectsUnknownCategory(@Autowired MockMvc mvc) throws Exception {
+        mvc.perform(post("/api/products").header("Authorization", AUTH)
+                        .contentType(MediaType.APPLICATION_JSON).content("""
+                                {"sku":"test","name":"Test","price":1,"currency":"INR","categoryId":9223372036854775807}
+                                """))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.type").value("urn:shopsphere:catalog:unknown-category"));
+    }
+
+    @Test
+    @Transactional
+    void filtersBeforeSortingPagingAndCounting(@Autowired MockMvc mvc, @Autowired ProductRepository products)
+            throws Exception {
+        String marker = UUID.randomUUID().toString();
+        for (int price : new int[]{9, 10, 20, 21}) {
+            products.save(new Product(UUID.randomUUID().toString(), "Desk " + marker + " Lamp",
+                    BigDecimal.valueOf(price), "INR"));
+        }
+        products.save(new Product(UUID.randomUUID().toString(), marker + " Chair", BigDecimal.TEN, "INR"));
+
+        String query = "/api/products?name=" + marker + "%20LAMP";
+        mvc.perform(get("/api/products").param("name", "  " + marker + " LAMP  ")
+                        .param("minPrice", "10.000").param("maxPrice", "20")
+                        .param("size", "1").param("page", "1").param("sort", "price"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.items[0].price").value(20))
+                .andExpect(jsonPath("$.totalElements").value(2))
+                .andExpect(jsonPath("$.totalPages").value(2))
+                .andExpect(jsonPath("$.hasNext").value(false));
+        mvc.perform(get(java.net.URI.create(query + "&minPrice=20")))
+                .andExpect(jsonPath("$.totalElements").value(2));
+        mvc.perform(get(java.net.URI.create(query + "&maxPrice=10")))
+                .andExpect(jsonPath("$.totalElements").value(2));
+        mvc.perform(get(java.net.URI.create(query + "&minPrice=11&maxPrice=11")))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.items").isEmpty())
+                .andExpect(jsonPath("$.totalElements").value(0));
+    }
+
+    @Test
+    @Transactional
+    void treatsLikeMetacharactersLiterally(@Autowired MockMvc mvc, @Autowired ProductRepository products)
+            throws Exception {
+        String prefix = UUID.randomUUID().toString();
+        Product match = products.save(new Product(prefix, prefix + "!%_", BigDecimal.ONE, "INR"));
+        products.save(new Product(UUID.randomUUID().toString(), prefix + "!abc", BigDecimal.ONE, "INR"));
+        mvc.perform(get("/api/products").param("name", prefix + "!%_"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.totalElements").value(1))
+                .andExpect(jsonPath("$.items[0].id").value(match.getId()));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"minPrice=-1", "maxPrice=-0.01", "minPrice=1.001", "maxPrice=10000000000",
+            "minPrice=100&maxPrice=99", "minPrice=abc"})
+    void rejectsInvalidPriceFilters(String query, @Autowired MockMvc mvc) throws Exception {
+        mvc.perform(get("/api/products?" + query))
+                .andExpect(status().isBadRequest())
+                .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON));
+    }
+
+    @Test
+    void rejectsLongNamesAndHidesBindingDetails(@Autowired MockMvc mvc) throws Exception {
+        mvc.perform(get("/api/products").param("name", "x".repeat(201)))
+                .andExpect(status().isBadRequest());
+        mvc.perform(get("/api/products").param("maxPrice", "private-input"))
+                .andExpect(status().isBadRequest())
+                .andExpect(content().string(org.hamcrest.Matchers.not(
+                        org.hamcrest.Matchers.containsString("private-input"))));
+    }
+
+    @Test
+    void listsDefaultPageOverHttp(@LocalServerPort int port) {
+        var response = new TestRestTemplate().getForEntity(
+                "http://127.0.0.1:" + port + "/api/products", ProductController.ProductPage.class);
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
+        var body = response.getBody();
+        assertThat(body.page()).isZero();
+        assertThat(body.size()).isEqualTo(20);
+        assertThat(body.items()).hasSizeLessThanOrEqualTo(20)
+                .extracting(ProductController.ProductResponse::id).isSorted();
+    }
+
+    @Test
+    @Transactional
+    void breaksPriceTiesAcrossPages(@Autowired ProductRepository products, @Autowired MockMvc mvc,
+                                    @Autowired org.springframework.jdbc.core.JdbcTemplate jdbc) throws Exception {
+        long before = jdbc.queryForObject("select count(*) from products", Long.class);
+        BigDecimal maximum = new BigDecimal("9999999999.99");
+        Product first = products.save(new Product(UUID.randomUUID().toString(), "Tie", maximum, "INR"));
+        Product second = products.save(new Product(UUID.randomUUID().toString(), "Tie", maximum, "INR"));
+        String path = "/api/products?size=1&sort=price&direction=desc&page=";
+        mvc.perform(get(path + "0"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.items.length()").value(1))
+                .andExpect(jsonPath("$.items[0].id").value(second.getId()))
+                .andExpect(jsonPath("$.totalElements").value(before + 2))
+                .andExpect(jsonPath("$.totalPages").value(before + 2))
+                .andExpect(jsonPath("$.hasNext").value(true));
+        mvc.perform(get(path + "1"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.page").value(1))
+                .andExpect(jsonPath("$.items[0].id").value(first.getId()));
+    }
+
+    @Test
+    void acceptsUpperBounds(@Autowired MockMvc mvc) throws Exception {
+        mvc.perform(get("/api/products?page=10000&size=100&sort=name"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.page").value(10000))
+                .andExpect(jsonPath("$.size").value(100));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"page=-1", "page=10001", "page=text", "size=0", "size=101",
+            "sort=unknown", "sort=price,id", "direction=sideways"})
+    void rejectsInvalidPageParameters(String query, @Autowired MockMvc mvc) throws Exception {
+        mvc.perform(get("/api/products?" + query))
+                .andExpect(status().isBadRequest())
+                .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON));
+    }
 
     @Test
     @Transactional

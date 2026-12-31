@@ -22,6 +22,12 @@ class CatalogExceptionHandler {
 
     record InvalidField(String field, String message) {}
 
+    @ExceptionHandler(UnknownCategoryException.class)
+    ProblemDetail unknownCategory(HttpServletRequest request) {
+        return CatalogProblems.create(request, HttpStatus.BAD_REQUEST,
+                "unknown-category", "Choose an existing category ID.");
+    }
+
     @ExceptionHandler(ProductNotFoundException.class)
     ProblemDetail productNotFound(HttpServletRequest request) {
         return CatalogProblems.create(request, HttpStatus.NOT_FOUND,
@@ -31,7 +37,8 @@ class CatalogExceptionHandler {
     @ExceptionHandler
     ProblemDetail validation(MethodArgumentNotValidException failure, HttpServletRequest request) {
         var errors = failure.getBindingResult().getFieldErrors().stream()
-                .map(error -> new InvalidField(error.getField(), error.getDefaultMessage()))
+                .map(error -> new InvalidField(error.getField(),
+                        error.isBindingFailure() ? "Invalid field format" : error.getDefaultMessage()))
                 .sorted(Comparator.comparing(InvalidField::field).thenComparing(InvalidField::message))
                 .toList();
         ProblemDetail problem = CatalogProblems.create(request, HttpStatus.BAD_REQUEST,

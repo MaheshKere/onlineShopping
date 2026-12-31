@@ -1,4 +1,4 @@
-# ShopSphere · handoff after Phase 1, Unit 1.10
+# ShopSphere · handoff after Phase 1, Unit 1.14
 
 Mahesh has 12 years of Java experience including telecom microservices. Goal is senior, lead and solution architect reasoning through a practical shopping system. Codex implements one unit per explicit NEXT. Do not infer professional incidents or mastery.
 
@@ -14,7 +14,7 @@ Target independent Spring Boot services from day one. Product Catalog owns curre
 4. A provider reports a successful charge after the reservation expired and Order restarted. What evidence would you inspect and how would you decide the final outcome?
 5. Scaling from 5 to 50 pods doubles p99 latency while CPU stays at 20%. What would you measure first and how would you test your hypothesis?
 
-No answers assessed or gaps inferred. Next only on NEXT — 1.11, entity lifecycle, dirty checking and flush versus commit.
+No answers assessed or gaps inferred. Next only on NEXT — 1.15, query plans and index comparison.
  
 Unit 1.4 follow-up. Run-CatalogDev.ps1 verified dev plus postgres startup with SELECT 1 and no migration role. CatalogDatabaseTests now uses dev. All six tests passed. Default remains database independent.
 
@@ -29,3 +29,11 @@ Unit 1.8 verified Jakarta validation on CreateProduct before controller executio
 Unit 1.9 completed. Verify-CatalogDatabase.ps1 passed 32 tests including 17 HTTP checks after fixing handler priority. Live HTTP checked 401 and validated 400. MockMvc covered 409, malformed JSON and default 415. Other integrity failures map to a generic 500, not exercised. Review the filter versus MVC boundary and advice order.
 
 Unit 1.10 verified GET /api/products/{id} without the local write token. Shared ProductResponse, read-only service and ProductNotFoundException advice. All 38 tests passed including 23 HTTP tests. Live JAR checked 200 for ID 67, 400 for zero and 404 for a missing positive ID. One existing row preserved. Verification server stopped. Review why missing rows and database failures differ.
+
+Unit 1.11 completed. Product.changePrice shares validation with construction. 41 regular tests and one separate ProductCommitIT passed. Repeated finds shared identity until detach. Removal rolled back before DELETE. Same-transaction JDBC saw 1.00 then 2.50 after flush, rollback left no test row. Disposable PostgreSQL reader saw 1.00 during the writer transaction and 10.00 after commit. No update API. Review first-level caching, dirty checking and visibility. Understanding unassessed.
+
+Unit 1.12 completed. GET /api/products uses a bounded zero-based PageRequest with approved sort fields and ID tie-breaking. Verified 52 regular tests and isolated ProductCommitIT. Observed SQL count on full pages and no count on a short first page. No scale benchmark. Discuss offset drift and Page versus Slice. Understanding unassessed.
+
+Unit 1.13 completed. ProductFilter builds a JPA Specification for name and inclusive minPrice/maxPrice. Tests passed for 61 regular cases and separate ProductCommitIT. PostgreSQL SQL traces confirmed matching predicates for content and count. No query plan benchmark. Review wildcard escaping and filtering before pagination. Understanding unassessed.
+
+Unit 1.14 complete. Flyway V2 added optional Catalog categories. Product.category is lazy. EntityGraph on findAll and findById produced LEFT JOIN. Three products with distinct categories required four SELECTs with lazy access versus one joined short page, two statements for a full page including count. Verified 64 regular tests and isolated ProductCommitIT. Two original products remain uncategorized and zero categories remain after rollback. Optional categoryId on POST. No performance benchmark. Understanding unassessed.

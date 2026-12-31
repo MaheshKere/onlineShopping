@@ -11,6 +11,13 @@ import static org.assertj.core.api.Assertions.assertThatIllegalArgumentException
 
 class ProductTests {
     @Test
+    void rejectedPriceChangeLeavesOriginalPriceIntact() {
+        Product product = new Product("SKU", "Sample", BigDecimal.ONE, "INR");
+        assertThatIllegalArgumentException().isThrownBy(() -> product.changePrice(new BigDecimal("1.005")));
+        assertThat(product.getPrice()).isEqualTo(new BigDecimal("1.00"));
+    }
+
+    @Test
     void allowsZeroAndNormalizesTrailingZeros() {
         Product product = new Product("SKU", "Sample", new BigDecimal("0.000"), "INR");
         assertThat(product.getId()).isNull();

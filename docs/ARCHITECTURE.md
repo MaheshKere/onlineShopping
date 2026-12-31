@@ -331,3 +331,73 @@ sequenceDiagram
 ```
 
 The dev filter checks POST only. A loopback GET uses the Tomcat request thread. Break in ProductService.getById and SimpleJpaRepository.findById. Inspect the Optional and step into productNotFound for an absent ID. A cold primary key lookup uses a SELECT through Hibernate and HikariCP. The read-only hint allows optimizations and does not replace database permissions. Database failures propagate separately. With open-in-view disabled the shared response reads only loaded scalar fields. No Inventory lookup or stock guarantee.
+
+## Product lifecycle
+
+Unit 1.11 uses ProductLifecycleTests to trace state without changing live listings.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Transient: new Product
+    Transient --> Managed: persist
+    Managed --> Detached: detach or clear
+    Managed --> Removed: remove
+    Detached --> Managed: merge returns a managed copy
+```
+
+For the same identifier in one persistence context, find reuses a managed object. After detach a change to the original was ignored. Reloading issued one SELECT. The removed state was inspected before rollback. No DELETE was executed and catalog_app still lacks that privilege.
+
+Break at changePrice and EntityManager.flush in ProductLifecycleTests. Inspect em.contains(product), the price and Hibernate DefaultFlushEntityEventListener.dirtyCheck. In ordinary snapshot tracking Hibernate compares loaded state with current state. JDBC on the same transaction saw 1.00 before flush and 2.50 afterward. Rollback undid both INSERT and UPDATE. A generated ID can still be consumed.
+
+In ProductCommitIT the writer flushes 10.00 over a committed 1.00. A REQUIRES_NEW read suspends the outer transaction on the same thread and borrows another connection. PostgreSQL returns the previous committed price until the writer commits. The next transaction sees 10.00. Nested transactions of this form need spare pool capacity. This is a test technique.
+
+Hibernate emitted UPDATE public.products SET currency=?,name=?,price=?,sku=? WHERE id=? even though only price changed. Static SQL supports statement reuse. Without version checks a stale writer could overwrite another change. No concurrent update protection or public update endpoint was introduced.
+
+## Unit 1.12 · Bounded product pages
+
+```mermaid
+flowchart LR
+    A[GET collection] --> B[Validate page and sort]
+    B --> C[Read-only ProductService.list]
+    C --> D[Repository findAll with PageRequest]
+    D --> E[Ordered PostgreSQL page and optional count]
+    E --> F[ProductPage DTO]
+```
+
+Break in ProductService.list and SimpleJpaRepository.readPage. Inspect pageable.getOffset(), page size and ordering. With SQL logging enabled the two one-item pages ordered by price DESC and id DESC each triggered a count. A short first page allowed inferring the total. Page supplies total pages. A Slice can fetch one extra row to infer whether more results exist without reporting totals.
+
+Separate HTTP requests do not share a snapshot. Inserts or price changes may shift offsets even with a unique tie-breaker. Deep offsets can require scanning many rows. Consider cursor pagination if measurements justify it. The local page cap limits requests, not the cost of counting all rows.
+
+## Unit 1.13 · Dynamic listing filters
+
+```mermaid
+flowchart LR
+    A[GET parameters] --> B[Validate ProductFilter]
+    B --> C[Read-only ProductService.list]
+    C --> D[Specification and PageRequest]
+    D --> E[Filtered ordered page]
+    D --> F[Filtered count if needed]
+```
+
+Break in ProductFilter.specification inside the lambda. Root identifies the product, CriteriaBuilder constructs optional predicates and cb.and combines them. An absent predicate leaves the listing unrestricted by that field. The repository declares only the paged specification signature. Separate derived methods would multiply with each optional field combination. PostgreSQL applies conditions before pagination so totals reflect matching rows. Parameter binding handles SQL values while LIKE escaping preserves literal user text. Lowercase substring searches can require scanning many rows. No new index or performance claim.
+
+## Unit 1.14 · Category fetch plans
+
+```mermaid
+erDiagram
+    CATEGORY o|--o{ PRODUCT : classifies
+    CATEGORY {
+        bigint id PK
+        varchar name UK
+    }
+    PRODUCT {
+        bigint id PK
+        bigint category_id FK
+    }
+```
+
+Catalog owns both tables. Product holds the nullable foreign key. Categories can be shared so no cascade or orphan removal is configured. V2 grants the application SELECT and INSERT on categories. No update or delete grant was added. Existing products remain valid.
+
+In CategoryFetchTests break at lazy.stream and service.list. Inspect Hibernate.isInitialized before touching category names. Expanding a proxy in the debugger can itself trigger SQL. A cold context with three distinct category IDs issued one product query then three category queries. Repeated IDs can reuse managed categories. Access after detachment without initialization can fail when open-in-view is disabled.
+
+A query-specific entity graph requests category data for listing and detail. Hibernate emitted LEFT JOIN and retained uncategorized products. This to-one join preserves row counts. A collection fetch join can multiply rows and compromise pagination. EAGER specifies availability but does not guarantee a single query. A DTO projection could reduce selected columns, while batch fetching reduces round trips when access is conditional. Full pages can still need a count. SQL statement counts are measured, latency gains are untested.
